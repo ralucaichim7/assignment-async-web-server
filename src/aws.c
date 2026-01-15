@@ -45,11 +45,29 @@ static int aws_on_path_cb(http_parser *p, const char *buf, size_t len)
 static void connection_prepare_send_reply_header(struct connection *conn)
 {
 	/* TODO: Prepare the connection buffer to send the reply header. */
+	const char *head_temp = "HTTP/1.1 200 OK\r\n"
+							"Server: AWS-SO\r\n"
+							"Content-Length: %zu\r\n"
+							"Connection: close\r\n"
+							"\r\n";
+	conn->send_len = (size_t)snprintf(conn->send_buffer, BUFSIZ,
+	                                  head_temp, conn->file_size);
+	conn->send_pos = 0;
+	conn->state = STATE_SENDING_HEADER;
 }
 
 static void connection_prepare_send_404(struct connection *conn)
 {
 	/* TODO: Prepare the connection buffer to send the 404 header. */
+	const char m[] = "HTTP/1.1 404 Not Found\r\n"
+					"Server: AWS-SO\r\n"
+					"Content-Length: 0\r\n"
+					"Connection: close\r\n"
+					"\r\n";
+	conn->send_pos = 0;
+	memcpy(c->send_buffer, m, sizeof(m) - 1);
+	conn->send_len = sizeof(m) - 1;
+	conn->state = STATE_SENDING_404;
 }
 
 static enum resource_type connection_get_resource_type(struct connection *conn)
@@ -57,6 +75,13 @@ static enum resource_type connection_get_resource_type(struct connection *conn)
 	/* TODO: Get resource type depending on request path/filename. Filename should
 	 * point to the static or dynamic folder.
 	 */
+	const char *path = conn->request_path;
+
+	if (strncmp(path, "/static/", 8) == 0)
+		return RESOURCE_TYPE_STATIC;
+
+	if (strncmp(path, "/dynamic/", 9) == 0)
+		return RESOURCE_TYPE_DYNAMIC;
 	return RESOURCE_TYPE_NONE;
 }
 
@@ -64,7 +89,20 @@ static enum resource_type connection_get_resource_type(struct connection *conn)
 struct connection *connection_create(int sockfd)
 {
 	/* TODO: Initialize connection structure on given socket. */
-	return NULL;
+	struct connection *c = calloc(1, sizeof(*c));
+	DIE(!c, "calloc connection");
+
+	c->sockfd = sockfd;
+	c->fd = -1;
+
+	c->eventfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	DIE(c->eventfd < 0, "eventfd");
+
+	http_parser_init(&c->request_parser, HTTP_REQUEST);
+	c->request_parser.data = c;
+
+	c->state = STATE_INITIAL;
+	return c;
 }
 
 void connection_start_async_io(struct connection *conn)
@@ -72,26 +110,57 @@ void connection_start_async_io(struct connection *conn)
 	/* TODO: Start asynchronous operation (read from file).
 	 * Use io_submit(2) & friends for reading data asynchronously.
 	 */
+	int r;
+
+	conn->state = STATE_ASYNC_ONGOING;
+	io_prep_pread(&conn->iocb, conn->fd, conn->recv_buffer, BUFSIZ, conn->file_pos);
+	conn->iocb.data = conn;
+
+	conn->piocb[0] = &conn->iocb;
+	r = io_submit(ctx, 1, c->piocb);
+
+	if (r < 0)
+		conn->state = STATE_CONNECTION_CLOSED;
 }
 
 void connection_remove(struct connection *conn)
 {
 	/* TODO: Remove connection handler. */
+	if (conn->fd >= 0)
+		close(c->fd);
+
+	if (conn->eventfd >= 0)
+		close(c->eventfd);
+
+	w_epoll_remove_fd(epollfd, conn->sockfd);
+	close(conn->sockfd);
+	free(conn);
 }
 
 void handle_new_connection(void)
 {
-	/* TODO: Handle a new connection request on the server socket. */
+	while (1) {
+		struct  sockaddr_in aux;
 
-	/* TODO: Accept new connection. */
+		socklen_t len = sizeof(aux);
 
-	/* TODO: Set socket to be non-blocking. */
+		int r = accept(listenfd, (struct sockaddr *)&aux, &len);
+		if (r < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				return ;
+			ERR("accept");
+			return ;
+		}
 
-	/* TODO: Instantiate new connection handler. */
+		int ft = fcntl(r, F_GETFL, 0);
+		if (ft >= 0)
+			fcntl(r, F_SETFL, ft | O_NONBLOCK);
 
-	/* TODO: Add socket to epoll. */
+		struct connection *c = connection_create(r);
+		w_epoll_add_ptr_in(epollfd, r, c);
 
-	/* TODO: Initialize HTTP_REQUEST parser. */
+		c->state = STATE_RECEIVING_DATA;
+	}
 }
 
 void receive_data(struct connection *conn)
@@ -99,6 +168,30 @@ void receive_data(struct connection *conn)
 	/* TODO: Receive message on socket.
 	 * Store message in recv_buffer in struct connection.
 	 */
+	ssize_t m = recv(conn->sockfd, conn->recv_buffer + conn->recv_len,
+	                 BUFSIZ - conn->recv_len, 0);
+
+	if (m < 0) {
+		if (errno != EAGAIN && errno != EWOULDBLOCK)
+			conn->state = STATE_CONNECTION_CLOSED;
+		return;
+	}
+
+	if (m == 0) {
+		conn->state = STATE_CONNECTION_CLOSED;
+		return;
+	}
+	conn->recv_len += (size_t)n;
+
+	if (conn->recv_len < 4)
+		return;
+
+	for (size_t i = 0; i + 3 < c->recv_len; i++) {
+		if (!memcmp(conn->recv_buffer + i, "\r\n\r\n", 4)) {
+			parse_header(c);
+			return;
+		}
+	}
 }
 
 int connection_open_file(struct connection *conn)
