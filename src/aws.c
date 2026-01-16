@@ -113,15 +113,18 @@ void connection_start_async_io(struct connection *conn)
 	 */
 	int r;
 
-	conn->state = STATE_ASYNC_ONGOING;
-	io_prep_pread(&conn->iocb, conn->fd, conn->recv_buffer, BUFSIZ, conn->file_pos);
-	conn->iocb.data = conn;
+    conn->state = STATE_ASYNC_ONGOING;
+    
+    io_prep_pread(&conn->iocb, conn->fd, conn->recv_buffer, BUFSIZ, conn->file_pos);
+    
+    io_set_eventfd(&conn->iocb, conn->eventfd);
+    
+    conn->piocb[0] = &conn->iocb;
 
-	conn->piocb[0] = &conn->iocb;
-	r = io_submit(ctx, 1, conn->piocb);
+    r = io_submit(ctx, 1, conn->piocb);
 
-	if (r < 0)
-		conn->state = STATE_CONNECTION_CLOSED;
+    if (r < 0)
+        conn->state = STATE_CONNECTION_CLOSED;
 }
 
 void connection_remove(struct connection *conn)
@@ -228,36 +231,42 @@ void connection_complete_async_io(struct connection *conn)
 	/* TODO: Complete asynchronous operation; operation returns successfully.
 	 * Prepare socket for sending.
 	 */
-	struct io_event event;
-	struct timespec tm = {0, 0};
+	struct io_event events[1];
+    struct timespec tm = {0, 0};
+    uint64_t val;
+    ssize_t rc;
 
-	int get = io_getevents(ctx, 0, 1, &event, &tm);
+    rc = read(conn->eventfd, &val, sizeof(val));
+    if (rc < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            conn->state = STATE_CONNECTION_CLOSED;
+            return;
+        }
+    }
 
-	if (get <= 0)
-		return;
+    int n = io_getevents(ctx, 1, 1, events, &tm);
 
-	if (event.data != conn)
-		return;
+    if (n > 0) {
+        if ((ssize_t)events[0].res < 0) {
+            conn->state = STATE_CONNECTION_CLOSED;
+            return;
+        }
 
-	if ((ssize_t)event.res < 0) {
-		conn->state = STATE_CONNECTION_CLOSED;
-		return;
-	}
+        conn->async_read_len = (size_t)events[0].res;
 
-	conn->async_read_len = (size_t)event.res;
+        if (conn->async_read_len == 0) {
+            conn->state = STATE_DATA_SENT;
+        } else {
+            memcpy(conn->send_buffer, conn->recv_buffer, conn->async_read_len);
+            conn->send_len = conn->async_read_len;
+            conn->send_pos = 0;
+            conn->file_pos += conn->async_read_len;
 
-	if (conn->async_read_len == 0) {
-		conn->state = STATE_DATA_SENT;
-		return;
-	}
-
-	memcpy(conn->send_buffer, conn->recv_buffer, conn->async_read_len);
-	conn->send_len = conn->async_read_len;
-	conn->send_pos = 0;
-	conn->file_pos += conn->async_read_len;
-
-	conn->state = STATE_SENDING_DATA;
-	w_epoll_update_ptr_inout(epollfd, conn->sockfd, conn);
+            conn->state = STATE_SENDING_DATA;
+            
+            connection_send_dynamic(conn);
+        }
+    }
 }
 
 int parse_header(struct connection *conn)
@@ -377,12 +386,15 @@ void handle_input(struct connection *conn)
 	 */
 
 	switch (conn->state) {
-	case STATE_RECEIVING_DATA:
-		receive_data(conn);
-		break;
-	default:
-		break;
-	}
+    case STATE_RECEIVING_DATA:
+        receive_data(conn);
+        break;
+    case STATE_ASYNC_ONGOING:
+        connection_complete_async_io(conn);
+        break;
+    default:
+        break;
+    }
 }
 
 void handle_output(struct connection *conn)
@@ -450,63 +462,37 @@ int main(void)
 {
 	int rc;
 
-	/* TODO: Initialize asynchronous operations. */
-	rc = io_setup(MAX, &ctx);
-	DIE(rc < 0, "io_setup");
+    rc = io_setup(MAX, &ctx);
+    DIE(rc < 0, "io_setup");
 
-	/* TODO: Initialize multiplexing. */
-	epollfd = w_epoll_create();
-	DIE(epollfd < 0, "w_epoll_create");
+    epollfd = w_epoll_create();
+    DIE(epollfd < 0, "w_epoll_create");
 
-	/* TODO: Create server socket. */
-	listenfd = tcp_create_listener(AWS_LISTEN_PORT, DEFAULT_LISTEN_BACKLOG);
-	DIE(listenfd < 0, "tcp_create_listener");
+    listenfd = tcp_create_listener(AWS_LISTEN_PORT, DEFAULT_LISTEN_BACKLOG);
+    DIE(listenfd < 0, "tcp_create_listener");
 
-	/* TODO: Add server socket to epoll object*/
-	int flags = fcntl(listenfd, F_GETFL, 0);
+    int flags = fcntl(listenfd, F_GETFL, 0);
+    if (flags >= 0)
+        fcntl(listenfd, F_SETFL, flags | O_NONBLOCK);
 
-	if (flags >= 0)
-		fcntl(listenfd, F_SETFL, flags | O_NONBLOCK);
+    rc = w_epoll_add_fd_in(epollfd, listenfd);
+    DIE(rc < 0, "w_epoll_add_fd_in");
 
-	/* Uncomment the following line for debugging. */
-	rc = w_epoll_add_fd_in(epollfd, listenfd);
-	DIE(rc < 0, "w_epoll_add_fd_in");
-	//dlog(LOG_INFO, "Server waiting for connections on port %d\n", AWS_LISTEN_PORT);
+    while (1) {
+        struct epoll_event rev;
 
-	/* server main loop */
-	while (1) {
-		struct epoll_event rev;
+        rc = epoll_wait(epollfd, &rev, 1, -1);
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            continue;
+        }
 
-		/* TODO: Wait for events. */
-		rc = epoll_wait(epollfd, &rev, 1, -1);
-		if (rc < 0) {
-			if (errno == EINTR)
-				continue;
-			continue;
-		}
+        if (rev.data.fd == listenfd)
+            handle_new_connection();
+        else
+            handle_client(rev.events, (struct connection *)rev.data.ptr);
+    }
 
-		/* TODO: Switch event types; consider
-		 *   - new connection requests (on server socket)
-		 *   - socket communication (on connection sockets)
-		 */
-		if (rev.data.fd == listenfd)
-			handle_new_connection();
-		else
-			handle_client(rev.events, (struct connection *)rev.data.ptr);
-
-		{
-			struct io_event events[MAX];
-			struct timespec ts = {0, 0};
-
-			int n = io_getevents(ctx, 0, MAX, events, &ts);
-
-			for (int i = 0; i < n; i++) {
-				struct connection *c = (struct connection *)events[i].data;
-
-				connection_complete_async_io(c);
-			}
-		}
-	}
-
-	return 0;
+    return 0;
 }
