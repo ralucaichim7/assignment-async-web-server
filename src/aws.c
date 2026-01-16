@@ -30,7 +30,7 @@ static int listenfd;
 static int epollfd;
 
 static io_context_t ctx;
-
+#define MAX_EVENTS 128
 static int aws_on_path_cb(http_parser *p, const char *buf, size_t len)
 {
 	struct connection *conn = (struct connection *)p->data;
@@ -59,14 +59,14 @@ static void connection_prepare_send_reply_header(struct connection *conn)
 static void connection_prepare_send_404(struct connection *conn)
 {
 	/* TODO: Prepare the connection buffer to send the 404 header. */
-	const char m[] = "HTTP/1.1 404 Not Found\r\n"
+	const char *m = "HTTP/1.1 404 Not Found\r\n"
 					"Server: AWS-SO\r\n"
 					"Content-Length: 0\r\n"
 					"Connection: close\r\n"
 					"\r\n";
+	memcpy(conn->send_buffer, m, strlen(m));
+	conn->send_len = strlen(m);
 	conn->send_pos = 0;
-	memcpy(c->send_buffer, m, sizeof(m) - 1);
-	conn->send_len = sizeof(m) - 1;
 	conn->state = STATE_SENDING_404;
 }
 
@@ -117,7 +117,7 @@ void connection_start_async_io(struct connection *conn)
 	conn->iocb.data = conn;
 
 	conn->piocb[0] = &conn->iocb;
-	r = io_submit(ctx, 1, c->piocb);
+	r = io_submit(ctx, 1, conn->piocb);
 
 	if (r < 0)
 		conn->state = STATE_CONNECTION_CLOSED;
@@ -127,10 +127,10 @@ void connection_remove(struct connection *conn)
 {
 	/* TODO: Remove connection handler. */
 	if (conn->fd >= 0)
-		close(c->fd);
+		close(conn->fd);
 
 	if (conn->eventfd >= 0)
-		close(c->eventfd);
+		close(conn->eventfd);
 
 	w_epoll_remove_fd(epollfd, conn->sockfd);
 	close(conn->sockfd);
@@ -140,7 +140,7 @@ void connection_remove(struct connection *conn)
 void handle_new_connection(void)
 {
 	while (1) {
-		struct  sockaddr_in aux;
+		struct sockaddr_in aux;
 
 		socklen_t len = sizeof(aux);
 
@@ -152,9 +152,9 @@ void handle_new_connection(void)
 			return ;
 		}
 
-		int ft = fcntl(r, F_GETFL, 0);
-		if (ft >= 0)
-			fcntl(r, F_SETFL, ft | O_NONBLOCK);
+		int f = fcntl(r, F_GETFL, 0);
+		if (f >= 0)
+			fcntl(r, F_SETFL, f | O_NONBLOCK);
 
 		struct connection *c = connection_create(r);
 		w_epoll_add_ptr_in(epollfd, r, c);
@@ -168,37 +168,55 @@ void receive_data(struct connection *conn)
 	/* TODO: Receive message on socket.
 	 * Store message in recv_buffer in struct connection.
 	 */
-	ssize_t m = recv(conn->sockfd, conn->recv_buffer + conn->recv_len,
+	ssize_t b = recv(conn->sockfd, conn->recv_buffer + conn->recv_len,
 	                 BUFSIZ - conn->recv_len, 0);
 
-	if (m < 0) {
+	if (b < 0) {
 		if (errno != EAGAIN && errno != EWOULDBLOCK)
 			conn->state = STATE_CONNECTION_CLOSED;
 		return;
 	}
 
-	if (m == 0) {
+	if (b == 0) {
 		conn->state = STATE_CONNECTION_CLOSED;
 		return;
 	}
-	conn->recv_len += (size_t)n;
+	conn->recv_len += (size_t)b;
 
 	if (conn->recv_len < 4)
 		return;
 
-	for (size_t i = 0; i + 3 < c->recv_len; i++) {
+	for (size_t i = 0; i + 3 < conn->recv_len; i++) {
 		if (!memcmp(conn->recv_buffer + i, "\r\n\r\n", 4)) {
-			parse_header(c);
+			parse_header(conn);
 			return;
 		}
 	}
 }
-
+//////////
 int connection_open_file(struct connection *conn)
 {
 	/* TODO: Open file and update connection fields. */
+	char p[BUFSIZ];
+	struct stat s;
 
-	return -1;
+	if (strstr(conn->request_path, ".."))
+		return -1;
+
+	snprintf(p, BUFSIZ, "%s%s", AWS_DOCUMENT_ROOT, conn->request_path + 1);
+	conn->fd = open(p, O_RDONLY);
+	if (conn->fd < 0)
+		return -1;
+
+	if (fstat(conn->fd, &s) < 0) {
+		close(conn->fd);
+		conn->fd = -1;
+		return -1;
+	}
+
+	conn->file_size = (size_t)s.st_size;
+	conn->file_pos = 0;
+	return 0;
 }
 
 void connection_complete_async_io(struct connection *conn)
@@ -206,6 +224,36 @@ void connection_complete_async_io(struct connection *conn)
 	/* TODO: Complete asynchronous operation; operation returns successfully.
 	 * Prepare socket for sending.
 	 */
+	struct io_event event;
+	struct timespec tm = {0, 0};
+
+	int get = io_getevents(ctx, 0, 1, &event, &tm);
+	if (get <= 0)
+		return;
+
+	if (event.data != conn)
+		return;
+
+	if ((ssize_t)event.res < 0) {
+		conn->state = STATE_CONNECTION_CLOSED;
+		return;
+	}
+
+	conn->async_read_len = (size_t)event.res;
+
+	if (conn->async_read_len == 0) {
+		conn->state = STATE_DATA_SENT;
+		return;
+	}
+
+	memcpy(conn->send_buffer, conn->recv_buffer, conn->async_read_len);
+	conn->send_len = conn->async_read_len;
+	conn->send_pos = 0;
+	conn->file_pos += conn->async_read_len;
+
+	conn->state = STATE_SENDING_DATA;
+	w_epoll_update_ptr_inout(epollfd, conn->sockfd, conn);
+
 }
 
 int parse_header(struct connection *conn)
@@ -224,13 +272,49 @@ int parse_header(struct connection *conn)
 		.on_headers_complete = 0,
 		.on_message_complete = 0
 	};
+
+	settings_on_path.on_path = aws_on_path_cb;
+	http_parser_execute(&conn->request_parser, &settings_on_path, conn->recv_buffer, conn->recv_len);
+
+	if (!conn->have_path)
+		return 0;
+
+	conn->res_type = connection_get_resource_type(conn);
+
+	if (conn->res_type == RESOURCE_TYPE_NONE || strstr(conn->request_path, "..")) {
+		connection_prepare_send_404(conn);
+		w_epoll_update_ptr_inout(epollfd, conn->sockfd, conn);
+		return 0;
+	}
+
+	if (connection_open_file(conn) < 0)
+		connection_prepare_send_404(conn);
+	else
+		connection_prepare_send_reply_header(conn);
+
+	w_epoll_update_ptr_inout(epollfd, conn->sockfd, conn);
 	return 0;
 }
 
 enum connection_state connection_send_static(struct connection *conn)
 {
 	/* TODO: Send static data using sendfile(2). */
-	return STATE_NO_STATE;
+	off_t off = (off_t)conn->file_pos;
+	size_t l = conn->file_size - conn->file_pos;
+
+	ssize_t m = sendfile(conn->sockfd, conn->fd, &off, l);
+	if (m < 0) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK)
+			return STATE_SENDING_DATA;
+		return STATE_CONNECTION_CLOSED;
+	}
+
+	conn->file_pos = (size_t)off;
+
+	if (conn->file_pos >= conn->file_size)
+		return STATE_DATA_SENT;
+
+	return STATE_SENDING_DATA;
 }
 
 int connection_send_data(struct connection *conn)
@@ -239,7 +323,22 @@ int connection_send_data(struct connection *conn)
 	/* TODO: Send as much data as possible from the connection send buffer.
 	 * Returns the number of bytes sent or -1 if an error occurred
 	 */
-	return -1;
+	size_t l = conn->send_len - conn->send_pos;
+	if (l == 0)
+		return 1;
+
+	ssize_t m = send(conn->sockfd, conn->send_buffer + conn->send_pos, l, 0);
+	if (m < 0) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK)
+			return 0;
+		return -1;
+	}
+
+	conn->send_pos += (size_t)m;
+	if (conn->send_pos == conn->send_len)
+		return 1;
+
+	return 0;
 }
 
 
